@@ -1,0 +1,350 @@
+
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+  <title>Mundialito | Colegio Los Andes</title>
+
+  <!-- Estilos institucionales -->
+  <link rel="stylesheet" href="/styles.css?v=3">
+</head>
+
+<body>
+
+  <!-- ENCABEZADO -->
+  <header class="hero">
+    <div class="hero-inner">
+
+      <div class="brand">
+        <img src="/assets/logo-colegio.png" alt="Logo Colegio Los Andes">
+        <span>COLEGIO LOS ANDES</span>
+      </div>
+
+      <div class="hero-row">
+        <div>
+          <p class="eyebrow">DEPORTE · INTEGRACIÓN · COMPETENCIA</p>
+          <h1>Mundialito de Fútbol</h1>
+          <p class="hero-subtitle">
+            Sigue los resultados y la clasificación del campeonato.
+          </p>
+        </div>
+
+        <button class="btn btn-outline-light" id="adminOpen">
+          Acceso administrador
+        </button>
+      </div>
+
+    </div>
+  </header>
+
+  <main class="container">
+
+    <!-- TABLA DE POSICIONES -->
+    <section class="panel">
+
+      <div class="tabs" id="groupTabs"></div>
+
+      <div class="section-heading">
+        <div>
+          <h2 id="groupTitle">Grupo A</h2>
+          <p class="muted" id="groupSubtitle">
+            Clasificación actual · Actualizada automáticamente
+          </p>
+        </div>
+
+        <span class="qualification-pill">
+          Tabla de posiciones
+        </span>
+      </div>
+
+      <div class="stats" id="stats"></div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th class="team-col">EQUIPO</th>
+              <th>PJ</th>
+              <th>G</th>
+              <th>E</th>
+              <th>P</th>
+              <th>GF</th>
+              <th>GC</th>
+              <th>DG</th>
+              <th>PTS</th>
+            </tr>
+          </thead>
+
+          <tbody id="standingsBody">
+            <tr>
+              <td colspan="10">Cargando clasificación...</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="table-footer">
+        <span>
+          <span class="legend-dot"></span>
+          Zona de clasificación
+        </span>
+
+        <span>Victoria = 3 pts · Empate = 1 pt</span>
+      </div>
+
+    </section>
+
+    <!-- PANEL ADMINISTRADOR -->
+    <section class="panel admin-panel hidden" id="adminPanel">
+
+      <div class="section-heading">
+        <div>
+          <h2>Panel de administración</h2>
+          <p class="muted">
+            Gestiona grupos, equipos y resultados del Mundialito.
+          </p>
+        </div>
+
+        <button class="btn btn-secondary" id="logoutBtn">
+          Cerrar sesión
+        </button>
+      </div>
+
+      <div class="admin-grid">
+
+        <!-- REGISTRAR RESULTADO -->
+        <div class="form-card">
+
+          <h3>Registrar resultado</h3>
+
+          <form id="resultForm">
+
+            <div class="form-grid">
+
+              <label>
+                Grupo local
+                <select id="homeGroup" required></select>
+              </label>
+
+              <label>
+                Equipo local
+                <select id="homeTeam" required></select>
+              </label>
+
+              <label>
+                Goles
+                <input
+                  type="number"
+                  id="homeGoals"
+                  min="0"
+                  max="99"
+                  value="0"
+                  required
+                >
+              </label>
+
+              <label>
+                Grupo visitante
+                <select id="awayGroup" required></select>
+              </label>
+
+              <label>
+                Equipo visitante
+                <select id="awayTeam" required></select>
+              </label>
+
+              <label>
+                Goles
+                <input
+                  type="number"
+                  id="awayGoals"
+                  min="0"
+                  max="99"
+                  value="0"
+                  required
+                >
+              </label>
+
+            </div>
+
+            <div class="form-grid-secondary">
+
+              <label>
+                Fecha del partido
+                <input type="date" id="matchDate" required>
+              </label>
+
+              <label>
+                Jornada
+                <input
+                  type="text"
+                  id="matchRound"
+                  placeholder="Ej. Fecha 1"
+                >
+              </label>
+
+            </div>
+
+            <button
+              type="submit"
+              class="btn btn-primary"
+            >
+              Guardar resultado
+            </button>
+
+            <p class="form-note">
+              La tabla de posiciones se recalcula automáticamente al guardar.
+            </p>
+
+          </form>
+
+        </div>
+
+        <!-- GESTIÓN DE GRUPOS Y EQUIPOS -->
+        <div class="form-card">
+
+          <h3>Gestionar grupos</h3>
+
+          <form id="groupForm" class="inline-form">
+            <input
+              type="text"
+              id="newGroupName"
+              placeholder="Ej. Grupo C"
+              required
+            >
+
+            <button type="submit" class="btn btn-primary btn-small">
+              Crear
+            </button>
+          </form>
+
+          <hr>
+
+          <h3>Agregar equipo al grupo seleccionado</h3>
+
+          <form id="teamForm" class="inline-form">
+            <input
+              type="text"
+              id="newTeamName"
+              placeholder="Nombre del equipo"
+              required
+            >
+
+            <button type="submit" class="btn btn-primary btn-small">
+              Agregar
+            </button>
+          </form>
+
+          <div class="team-editor" id="teamEditor"></div>
+
+        </div>
+
+      </div>
+
+      <!-- ACCIONES ADMINISTRATIVAS -->
+      <div class="section-heading">
+        <div>
+          <h2>Historial de partidos</h2>
+          <p class="muted">
+            Consulta y administra los resultados registrados.
+          </p>
+        </div>
+
+        <div class="match-actions">
+
+          <button class="btn btn-secondary btn-small hidden" id="exportBtn">
+            Exportar CSV
+          </button>
+
+          <button class="btn btn-danger-outline btn-small hidden" id="clearGroupBtn">
+            Borrar resultados del grupo
+          </button>
+
+        </div>
+      </div>
+
+      <div class="matches-list" id="matchesList"></div>
+
+    </section>
+
+    <!-- PIE DE PÁGINA -->
+    <footer class="site-footer">
+      <img src="/assets/logo.png" alt="">
+      <span>© Colegio Los Andes · Mundialito de Fútbol</span>
+    </footer>
+
+  </main>
+
+  <!-- VENTANA DE INICIO DE SESIÓN -->
+  <div class="modal hidden" id="loginModal">
+
+    <div class="modal-backdrop" data-close-modal></div>
+
+    <div class="modal-card">
+
+      <button
+        class="modal-close"
+        type="button"
+        data-close-modal
+        aria-label="Cerrar"
+      >
+        ×
+      </button>
+
+      <div class="modal-logo">
+        <img src="/assets/logo-colegio.png" alt="Colegio Los Andes">
+      </div>
+
+      <h2>Acceso administrador</h2>
+
+      <p class="muted">
+        Ingresa tus credenciales para gestionar el Mundialito.
+      </p>
+
+      <form id="loginForm">
+
+        <label>
+          Usuario
+          <input
+            type="text"
+            id="username"
+            placeholder="Usuario administrador"
+            autocomplete="username"
+            required
+          >
+        </label>
+
+        <label>
+          Contraseña
+          <input
+            type="password"
+            id="password"
+            placeholder="Contraseña"
+            autocomplete="current-password"
+            required
+          >
+        </label>
+
+        <p class="form-error" id="loginError"></p>
+
+        <button type="submit" class="btn btn-primary btn-full">
+          Iniciar sesión
+        </button>
+
+      </form>
+
+    </div>
+
+  </div>
+
+  <!-- NOTIFICACIONES -->
+  <div class="toast" id="toast"></div>
+
+  <!-- JAVASCRIPT -->
+  <script src="/app.js?v=3" defer></script>
+
+</body>
+</html>
