@@ -10,9 +10,9 @@ const crypto = require("crypto");
 const jwt = require("jsonwebtoken");
 
 const {
-  readDB,
-  writeDB,
+  pool,
   createInitialDB,
+  readDB,
   getStandings,
   normalizeGroupName,
   validateScore
@@ -24,11 +24,10 @@ const PORT = process.env.PORT || 8080;
 const JWT_SECRET = process.env.JWT_SECRET;
 
 if (!JWT_SECRET || JWT_SECRET.length < 24) {
-  console.error("Configura JWT_SECRET en .env con al menos 24 caracteres.");
-  process.exit(1);
+  throw new Error("Configura JWT_SECRET con al menos 24 caracteres.");
 }
 
-/* CONFIGURACIÓN DEL SERVIDOR */
+/* CONFIGURACIÓN */
 
 app.use(helmet({
   crossOriginResourcePolicy: {
@@ -44,11 +43,17 @@ app.use(cors({
 
 app.use(express.json({ limit: "1mb" }));
 
-app.use(express.static(
-  path.join(__dirname, "public")
-));
+app.use(express.static(path.join(__dirname, "public")));
 
-/* LIMITAR INTENTOS DE INICIO DE SESIÓN */
+/* MANEJO DE ERRORES ASÍNCRONOS */
+
+function asyncHandler(handler) {
+  return (req, res, next) => {
+    Promise.resolve(handler(req, res, next)).catch(next);
+  };
+}
+
+/* LIMITAR INTENTOS DE LOGIN */
 
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -60,7 +65,7 @@ const loginLimiter = rateLimit({
   }
 });
 
-/* VERIFICAR ADMINISTRADOR */
+/* AUTENTICACIÓN ADMINISTRATIVA */
 
 function requireAdmin(req, res, next) {
   const header = req.headers.authorization || "";
@@ -87,24 +92,50 @@ function requireAdmin(req, res, next) {
 
 /* FORMATO PÚBLICO DE GRUPO */
 
-function publicGroup(group) {
-  const db = readDB();
-
+function publicGroup(group, matches) {
   return {
     id: group.id,
     name: group.name,
-    teams: getStandings(group, db.matches)
+    teams: getStandings(group, matches)
   };
 }
 
-/* VERIFICAR SERVIDOR */
+/* CONSULTAR GRUPO CON SUS POSICIONES */
 
-app.get("/api/health", (req, res) => {
+async function getPublicGroup(groupId) {
+  const db = await readDB();
+
+  const group = db.groups.find(item => item.id === groupId);
+
+  if (!group) return null;
+
+  return publicGroup(group, db.matches);
+}
+
+/* VALIDAR QUE UN EQUIPO PERTENEZCA A UN GRUPO */
+
+async function teamBelongsToGroup(teamId, groupId) {
+  const result = await pool.query(
+    `SELECT id
+     FROM teams
+     WHERE id = $1 AND group_id = $2`,
+    [teamId, groupId]
+  );
+
+  return result.rowCount > 0;
+}
+
+/* HEALTH CHECK */
+
+app.get("/api/health", asyncHandler(async (req, res) => {
+  await pool.query("SELECT 1");
+
   res.json({
     ok: true,
-    service: "Mundialito Los Andes"
+    service: "Mundialito Los Andes",
+    database: "connected"
   });
-});
+}));
 
 /* INICIAR SESIÓN */
 
@@ -116,7 +147,7 @@ app.post("/api/auth/login", loginLimiter, (req, res) => {
 
   if (!configuredPassword) {
     return res.status(503).json({
-      error: "Falta configurar ADMIN_PASSWORD en .env."
+      error: "Falta configurar ADMIN_PASSWORD."
     });
   }
 
@@ -160,22 +191,18 @@ app.post("/api/auth/login", loginLimiter, (req, res) => {
 
 /* OBTENER TODOS LOS GRUPOS */
 
-app.get("/api/groups", (req, res) => {
-  const db = readDB();
+app.get("/api/groups", asyncHandler(async (req, res) => {
+  const db = await readDB();
 
   res.json(
-    db.groups.map(group => publicGroup(group))
+    db.groups.map(group => publicGroup(group, db.matches))
   );
-});
+}));
 
 /* OBTENER UN GRUPO */
 
-app.get("/api/groups/:id", (req, res) => {
-  const db = readDB();
-
-  const group = db.groups.find(
-    item => item.id === req.params.id
-  );
+app.get("/api/groups/:id", asyncHandler(async (req, res) => {
+  const group = await getPublicGroup(req.params.id);
 
   if (!group) {
     return res.status(404).json({
@@ -183,13 +210,13 @@ app.get("/api/groups/:id", (req, res) => {
     });
   }
 
-  res.json(publicGroup(group));
-});
+  res.json(group);
+}));
 
 /* OBTENER PARTIDOS */
 
-app.get("/api/matches", (req, res) => {
-  const db = readDB();
+app.get("/api/matches", asyncHandler(async (req, res) => {
+  const db = await readDB();
 
   let list = db.matches;
 
@@ -205,13 +232,12 @@ app.get("/api/matches", (req, res) => {
       (a, b) => new Date(b.createdAt) - new Date(a.createdAt)
     )
   );
-});
+}));
 
 /* CREAR GRUPO */
 
-app.post("/api/groups", requireAdmin, (req, res) => {
+app.post("/api/groups", requireAdmin, asyncHandler(async (req, res) => {
   const name = normalizeGroupName(req.body?.name);
-  const db = readDB();
 
   if (!name) {
     return res.status(400).json({
@@ -219,9 +245,13 @@ app.post("/api/groups", requireAdmin, (req, res) => {
     });
   }
 
-  if (db.groups.some(
-    group => group.name.toLowerCase() === name.toLowerCase()
-  )) {
+  const existing = await pool.query(
+    `SELECT id FROM tournament_groups
+     WHERE LOWER(name) = LOWER($1)`,
+    [name]
+  );
+
+  if (existing.rowCount) {
     return res.status(409).json({
       error: "Ya existe ese grupo."
     });
@@ -229,33 +259,25 @@ app.post("/api/groups", requireAdmin, (req, res) => {
 
   const group = {
     id: `grp_${Date.now()}`,
-    name,
-    teams: []
+    name
   };
 
-  db.groups.push(group);
+  await pool.query(
+    `INSERT INTO tournament_groups (id, name)
+     VALUES ($1, $2)`,
+    [group.id, group.name]
+  );
 
-  writeDB(db);
-
-  res.status(201).json(publicGroup(group));
-});
+  res.status(201).json({
+    ...group,
+    teams: []
+  });
+}));
 
 /* CAMBIAR NOMBRE DEL GRUPO */
 
-app.patch("/api/groups/:id", requireAdmin, (req, res) => {
-  const db = readDB();
-
-  const group = db.groups.find(
-    item => item.id === req.params.id
-  );
-
+app.patch("/api/groups/:id", requireAdmin, asyncHandler(async (req, res) => {
   const name = normalizeGroupName(req.body?.name);
-
-  if (!group) {
-    return res.status(404).json({
-      error: "Grupo no encontrado."
-    });
-  }
 
   if (!name) {
     return res.status(400).json({
@@ -263,31 +285,45 @@ app.patch("/api/groups/:id", requireAdmin, (req, res) => {
     });
   }
 
-  group.name = name;
-
-  writeDB(db);
-
-  res.json(publicGroup(group));
-});
-
-/* AGREGAR EQUIPO */
-
-app.post("/api/groups/:id/teams", requireAdmin, (req, res) => {
-  const db = readDB();
-
-  const group = db.groups.find(
-    item => item.id === req.params.id
+  const current = await pool.query(
+    `SELECT id FROM tournament_groups WHERE id = $1`,
+    [req.params.id]
   );
 
-  const name = String(req.body?.name || "")
-    .trim()
-    .slice(0, 60);
-
-  if (!group) {
+  if (!current.rowCount) {
     return res.status(404).json({
       error: "Grupo no encontrado."
     });
   }
+
+  const duplicate = await pool.query(
+    `SELECT id FROM tournament_groups
+     WHERE LOWER(name) = LOWER($1) AND id <> $2`,
+    [name, req.params.id]
+  );
+
+  if (duplicate.rowCount) {
+    return res.status(409).json({
+      error: "Ya existe ese grupo."
+    });
+  }
+
+  await pool.query(
+    `UPDATE tournament_groups SET name = $1 WHERE id = $2`,
+    [name, req.params.id]
+  );
+
+  res.json(await getPublicGroup(req.params.id));
+}));
+
+/* AGREGAR EQUIPO */
+
+app.post("/api/groups/:id/teams", requireAdmin, asyncHandler(async (req, res) => {
+  const groupId = req.params.id;
+
+  const name = String(req.body?.name || "")
+    .trim()
+    .slice(0, 60);
 
   if (!name) {
     return res.status(400).json({
@@ -295,52 +331,49 @@ app.post("/api/groups/:id/teams", requireAdmin, (req, res) => {
     });
   }
 
-  if (group.teams.some(
-    team => team.name.toLowerCase() === name.toLowerCase()
-  )) {
-    return res.status(409).json({
-      error: "Ese equipo ya existe."
-    });
-  }
-
-  group.teams.push({
-    id: `team_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-    name
-  });
-
-  writeDB(db);
-
-  res.status(201).json(publicGroup(group));
-});
-
-/* EDITAR EQUIPO */
-
-app.patch("/api/groups/:id/teams/:teamId", requireAdmin, (req, res) => {
-  const db = readDB();
-
-  const group = db.groups.find(
-    item => item.id === req.params.id
+  const group = await pool.query(
+    `SELECT id FROM tournament_groups WHERE id = $1`,
+    [groupId]
   );
 
-  const name = String(req.body?.name || "")
-    .trim()
-    .slice(0, 60);
-
-  if (!group) {
+  if (!group.rowCount) {
     return res.status(404).json({
       error: "Grupo no encontrado."
     });
   }
 
-  const team = group.teams.find(
-    item => item.id === req.params.teamId
+  const duplicate = await pool.query(
+    `SELECT id FROM teams
+     WHERE group_id = $1 AND LOWER(name) = LOWER($2)`,
+    [groupId, name]
   );
 
-  if (!team) {
-    return res.status(404).json({
-      error: "Equipo no encontrado."
+  if (duplicate.rowCount) {
+    return res.status(409).json({
+      error: "Ese equipo ya existe."
     });
   }
+
+  const teamId = `team_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+
+  await pool.query(
+    `INSERT INTO teams (id, group_id, name)
+     VALUES ($1, $2, $3)`,
+    [teamId, groupId, name]
+  );
+
+  res.status(201).json(await getPublicGroup(groupId));
+}));
+
+/* EDITAR EQUIPO */
+
+app.patch("/api/groups/:id/teams/:teamId", requireAdmin, asyncHandler(async (req, res) => {
+  const groupId = req.params.id;
+  const teamId = req.params.teamId;
+
+  const name = String(req.body?.name || "")
+    .trim()
+    .slice(0, 60);
 
   if (!name) {
     return res.status(400).json({
@@ -348,76 +381,84 @@ app.patch("/api/groups/:id/teams/:teamId", requireAdmin, (req, res) => {
     });
   }
 
-  if (group.teams.some(
-    item => item.id !== team.id &&
-      item.name.toLowerCase() === name.toLowerCase()
-  )) {
-    return res.status(409).json({
-      error: "Ya existe otro equipo con ese nombre."
-    });
-  }
-
-  team.name = name;
-
-  writeDB(db);
-
-  res.json(publicGroup(group));
-});
-
-/* ELIMINAR EQUIPO */
-
-app.delete("/api/groups/:id/teams/:teamId", requireAdmin, (req, res) => {
-  const db = readDB();
-
-  const group = db.groups.find(
-    item => item.id === req.params.id
+  const team = await pool.query(
+    `SELECT id FROM teams
+     WHERE id = $1 AND group_id = $2`,
+    [teamId, groupId]
   );
 
-  if (!group) {
-    return res.status(404).json({
-      error: "Grupo no encontrado."
-    });
-  }
-
-  const team = group.teams.find(
-    item => item.id === req.params.teamId
-  );
-
-  if (!team) {
+  if (!team.rowCount) {
     return res.status(404).json({
       error: "Equipo no encontrado."
     });
   }
 
-  const hasMatches = db.matches.some(match =>
-    (
-      (match.homeGroupId || match.groupId) === group.id &&
-      match.homeTeamId === team.id
-    ) ||
-    (
-      (match.awayGroupId || match.groupId) === group.id &&
-      match.awayTeamId === team.id
-    )
+  const duplicate = await pool.query(
+    `SELECT id FROM teams
+     WHERE group_id = $1
+     AND LOWER(name) = LOWER($2)
+     AND id <> $3`,
+    [groupId, name, teamId]
   );
 
-  if (hasMatches) {
+  if (duplicate.rowCount) {
+    return res.status(409).json({
+      error: "Ya existe otro equipo con ese nombre."
+    });
+  }
+
+  await pool.query(
+    `UPDATE teams SET name = $1
+     WHERE id = $2 AND group_id = $3`,
+    [name, teamId, groupId]
+  );
+
+  res.json(await getPublicGroup(groupId));
+}));
+
+/* ELIMINAR EQUIPO */
+
+app.delete("/api/groups/:id/teams/:teamId", requireAdmin, asyncHandler(async (req, res) => {
+  const groupId = req.params.id;
+  const teamId = req.params.teamId;
+
+  const team = await pool.query(
+    `SELECT id FROM teams
+     WHERE id = $1 AND group_id = $2`,
+    [teamId, groupId]
+  );
+
+  if (!team.rowCount) {
+    return res.status(404).json({
+      error: "Equipo no encontrado."
+    });
+  }
+
+  const matches = await pool.query(
+    `SELECT id FROM matches
+     WHERE (home_group_id = $1 AND home_team_id = $2)
+        OR (away_group_id = $1 AND away_team_id = $2)
+     LIMIT 1`,
+    [groupId, teamId]
+  );
+
+  if (matches.rowCount) {
     return res.status(409).json({
       error: "El equipo tiene partidos. Elimina primero esos resultados."
     });
   }
 
-  group.teams = group.teams.filter(
-    item => item.id !== team.id
+  await pool.query(
+    `DELETE FROM teams WHERE id = $1 AND group_id = $2`,
+    [teamId, groupId]
   );
 
-  writeDB(db);
-
   res.json({ ok: true });
-});
+}));
 
-/* REGISTRAR RESULTADO ENTRE GRUPOS */
+/* CREAR PARTIDO */
 
-app.post("/api/matches", requireAdmin, (req, res) => {
+app.post("/api/matches", requireAdmin, asyncHandler(async (req, res) => {
   const {
     homeGroupId,
     awayGroupId,
@@ -430,31 +471,36 @@ app.post("/api/matches", requireAdmin, (req, res) => {
     round
   } = req.body || {};
 
-  const db = readDB();
-
   const localGroupId = homeGroupId || groupId;
   const visitorGroupId = awayGroupId || groupId;
 
-  const homeGroup = db.groups.find(
-    group => group.id === localGroupId
+  if (!localGroupId || !visitorGroupId) {
+    return res.status(400).json({
+      error: "Selecciona los grupos local y visitante."
+    });
+  }
+
+  const groups = await pool.query(
+    `SELECT id FROM tournament_groups WHERE id = ANY($1::text[])`,
+    [[localGroupId, visitorGroupId]]
   );
 
-  const awayGroup = db.groups.find(
-    group => group.id === visitorGroupId
-  );
+  const groupIds = new Set(groups.rows.map(group => group.id));
 
-  if (!homeGroup || !awayGroup) {
+  if (!groupIds.has(localGroupId) || !groupIds.has(visitorGroupId)) {
     return res.status(404).json({
       error: "Selecciona los grupos local y visitante."
     });
   }
 
-  const validHomeTeam = homeGroup.teams.some(
-    team => team.id === homeTeamId
+  const validHomeTeam = await teamBelongsToGroup(
+    homeTeamId,
+    localGroupId
   );
 
-  const validAwayTeam = awayGroup.teams.some(
-    team => team.id === awayTeamId
+  const validAwayTeam = await teamBelongsToGroup(
+    awayTeamId,
+    visitorGroupId
   );
 
   if (!validHomeTeam || !validAwayTeam) {
@@ -478,8 +524,17 @@ app.post("/api/matches", requireAdmin, (req, res) => {
     });
   }
 
+  const matchDate = date || new Date().toISOString().slice(0, 10);
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(matchDate) ||
+      Number.isNaN(Date.parse(`${matchDate}T00:00:00Z`))) {
+    return res.status(400).json({
+      error: "La fecha del partido no es válida."
+    });
+  }
+
   const match = {
-    id: `match_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    id: `match_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
     groupId: localGroupId,
     homeGroupId: localGroupId,
     awayGroupId: visitorGroupId,
@@ -487,69 +542,194 @@ app.post("/api/matches", requireAdmin, (req, res) => {
     awayTeamId,
     homeGoals: Number(homeGoals),
     awayGoals: Number(awayGoals),
-    date: date || new Date().toISOString().slice(0, 10),
+    date: matchDate,
     round: String(round || "").trim().slice(0, 50),
     createdAt: new Date().toISOString()
   };
 
-  db.matches.push(match);
-
-  writeDB(db);
-
-  res.status(201).json(match);
-});
-
-/* ELIMINAR PARTIDO */
-
-app.delete("/api/matches/:id", requireAdmin, (req, res) => {
-  const db = readDB();
-
-  const previousCount = db.matches.length;
-
-  db.matches = db.matches.filter(
-    match => match.id !== req.params.id
+  await pool.query(
+    `INSERT INTO matches (
+      id, group_id, home_group_id, away_group_id,
+      home_team_id, away_team_id, home_goals, away_goals,
+      match_date, round_name, created_at
+    )
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+    [
+      match.id,
+      match.groupId,
+      match.homeGroupId,
+      match.awayGroupId,
+      match.homeTeamId,
+      match.awayTeamId,
+      match.homeGoals,
+      match.awayGoals,
+      match.date,
+      match.round,
+      match.createdAt
+    ]
   );
 
-  if (previousCount === db.matches.length) {
+  res.status(201).json(match);
+}));
+
+/* EDITAR PARTIDO */
+
+app.patch("/api/matches/:id", requireAdmin, asyncHandler(async (req, res) => {
+  const existing = await pool.query(
+    `SELECT * FROM matches WHERE id = $1`,
+    [req.params.id]
+  );
+
+  if (!existing.rowCount) {
     return res.status(404).json({
       error: "Partido no encontrado."
     });
   }
 
-  writeDB(db);
+  const current = existing.rows[0];
 
-  res.json({ ok: true });
-});
+  const homeGroupId = req.body.homeGroupId ||
+    req.body.groupId ||
+    current.home_group_id;
 
-/* ELIMINAR RESULTADOS QUE INVOLUCREN AL GRUPO */
+  const awayGroupId = req.body.awayGroupId ||
+    req.body.groupId ||
+    current.away_group_id;
 
-app.delete("/api/groups/:id/matches", requireAdmin, (req, res) => {
-  const db = readDB();
+  const homeTeamId = req.body.homeTeamId || current.home_team_id;
+  const awayTeamId = req.body.awayTeamId || current.away_team_id;
 
-  const group = db.groups.find(
-    item => item.id === req.params.id
+  const homeGoals = req.body.homeGoals ?? current.home_goals;
+  const awayGoals = req.body.awayGoals ?? current.away_goals;
+
+  const date = req.body.date || current.match_date.toISOString().slice(0, 10);
+  const round = req.body.round !== undefined
+    ? String(req.body.round).trim().slice(0, 50)
+    : current.round_name;
+
+  if (!validateScore(homeGoals) || !validateScore(awayGoals)) {
+    return res.status(400).json({
+      error: "Los goles deben ser enteros entre 0 y 99."
+    });
+  }
+
+  if (
+    homeGroupId === awayGroupId &&
+    homeTeamId === awayTeamId
+  ) {
+    return res.status(400).json({
+      error: "Un equipo no puede jugar contra sí mismo."
+    });
+  }
+
+  const validHomeTeam = await teamBelongsToGroup(
+    homeTeamId,
+    homeGroupId
   );
 
-  if (!group) {
+  const validAwayTeam = await teamBelongsToGroup(
+    awayTeamId,
+    awayGroupId
+  );
+
+  if (!validHomeTeam || !validAwayTeam) {
+    return res.status(400).json({
+      error: "Los equipos no pertenecen a los grupos seleccionados."
+    });
+  }
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+      Number.isNaN(Date.parse(`${date}T00:00:00Z`))) {
+    return res.status(400).json({
+      error: "La fecha del partido no es válida."
+    });
+  }
+
+  const updated = await pool.query(
+    `UPDATE matches SET
+      group_id = $1,
+      home_group_id = $2,
+      away_group_id = $3,
+      home_team_id = $4,
+      away_team_id = $5,
+      home_goals = $6,
+      away_goals = $7,
+      match_date = $8,
+      round_name = $9
+    WHERE id = $10
+    RETURNING
+      id,
+      group_id AS "groupId",
+      home_group_id AS "homeGroupId",
+      away_group_id AS "awayGroupId",
+      home_team_id AS "homeTeamId",
+      away_team_id AS "awayTeamId",
+      home_goals AS "homeGoals",
+      away_goals AS "awayGoals",
+      match_date::text AS date,
+      round_name AS round,
+      created_at AS "createdAt"`,
+    [
+      homeGroupId,
+      homeGroupId,
+      awayGroupId,
+      homeTeamId,
+      awayTeamId,
+      Number(homeGoals),
+      Number(awayGoals),
+      date,
+      round,
+      req.params.id
+    ]
+  );
+
+  res.json(updated.rows[0]);
+}));
+
+/* ELIMINAR PARTIDO */
+
+app.delete("/api/matches/:id", requireAdmin, asyncHandler(async (req, res) => {
+  const result = await pool.query(
+    `DELETE FROM matches WHERE id = $1 RETURNING id`,
+    [req.params.id]
+  );
+
+  if (!result.rowCount) {
+    return res.status(404).json({
+      error: "Partido no encontrado."
+    });
+  }
+
+  res.json({ ok: true });
+}));
+
+/* ELIMINAR TODOS LOS PARTIDOS DE UN GRUPO */
+
+app.delete("/api/groups/:id/matches", requireAdmin, asyncHandler(async (req, res) => {
+  const group = await pool.query(
+    `SELECT id FROM tournament_groups WHERE id = $1`,
+    [req.params.id]
+  );
+
+  if (!group.rowCount) {
     return res.status(404).json({
       error: "Grupo no encontrado."
     });
   }
 
-  db.matches = db.matches.filter(match =>
-    (match.homeGroupId || match.groupId) !== group.id &&
-    (match.awayGroupId || match.groupId) !== group.id
+  await pool.query(
+    `DELETE FROM matches
+     WHERE home_group_id = $1 OR away_group_id = $1`,
+    [req.params.id]
   );
 
-  writeDB(db);
-
   res.json({ ok: true });
-});
+}));
 
 /* EXPORTAR RESULTADOS A CSV */
 
-app.get("/api/export.csv", requireAdmin, (req, res) => {
-  const db = readDB();
+app.get("/api/export.csv", requireAdmin, asyncHandler(async (req, res) => {
+  const db = await readDB();
 
   const rows = [[
     "Grupos",
@@ -603,9 +783,9 @@ app.get("/api/export.csv", requireAdmin, (req, res) => {
   );
 
   res.send(csv);
-});
+}));
 
-/* CARGAR PÁGINA PRINCIPAL */
+/* PÁGINA PRINCIPAL */
 
 app.get("*", (req, res) => {
   res.sendFile(
@@ -613,10 +793,51 @@ app.get("*", (req, res) => {
   );
 });
 
-/* INICIAR SERVIDOR */
+/* MANEJO CENTRALIZADO DE ERRORES */
 
-createInitialDB();
+app.use((error, req, res, next) => {
+  console.error("Error en la aplicación:", error);
 
-app.listen(PORT, () => {
-  console.log(`Mundialito Los Andes: http://localhost:${PORT}`);
+  if (res.headersSent) {
+    return next(error);
+  }
+
+  if (error.code === "23505") {
+    return res.status(409).json({
+      error: "Ya existe un registro con esos datos."
+    });
+  }
+
+  if (error.code === "23503") {
+    return res.status(409).json({
+      error: "No se puede realizar la operación porque existen registros relacionados."
+    });
+  }
+
+  res.status(500).json({
+    error: "Ocurrió un error interno. Intenta nuevamente."
+  });
 });
+
+/* INICIAR SERVIDOR LOCAL */
+
+async function startServer() {
+  try {
+    await createInitialDB();
+
+    app.listen(PORT, () => {
+      console.log(`Mundialito Los Andes: http://localhost:${PORT}`);
+    });
+
+  } catch (error) {
+    console.error("No se pudo iniciar el servidor:", error);
+    process.exit(1);
+  }
+}
+// Iniciar servidor cuando se ejecuta localmente
+if (require.main === module) {
+  startServer();
+}
+
+// Exportar Express para Vercel
+module.exports = app;
